@@ -20,7 +20,7 @@ export async function GET(request: NextRequest) {
   const results = new Map<string, SearchResultItem>();
 
   if (mode === "keyword" || mode === "both") {
-    const keywordMatches = listIdeas({ q });
+    const keywordMatches = await listIdeas({ q });
     for (const idea of keywordMatches) {
       results.set(idea.id, { idea, matchType: "keyword", similarity: null });
     }

@@ -4,7 +4,7 @@ import { createIdea, listIdeas } from "@/lib/repository";
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
 
-  const ideas = listIdeas({
+  const ideas = await listIdeas({
     contentType: searchParams.get("contentType") || undefined,
     category: searchParams.get("category") || undefined,
     status: searchParams.get("status") || undefined,

@@ -6,7 +6,7 @@ export async function GET(
   ctx: RouteContext<"/api/ideas/[id]">
 ) {
   const { id } = await ctx.params;
-  const idea = getIdeaById(id);
+  const idea = await getIdeaById(id);
   if (!idea) {
     return NextResponse.json({ error: "Idea not found" }, { status: 404 });
   }
@@ -37,7 +37,7 @@ export async function DELETE(
   ctx: RouteContext<"/api/ideas/[id]">
 ) {
   const { id } = await ctx.params;
-  const ok = deleteIdea(id);
+  const ok = await deleteIdea(id);
   if (!ok) {
     return NextResponse.json({ error: "Idea not found" }, { status: 404 });
   }

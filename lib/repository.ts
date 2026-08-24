@@ -17,7 +17,7 @@ export interface CreateIdeaInput {
 }
 
 export async function createIdea(input: CreateIdeaInput): Promise<Idea> {
-  const db = getDb();
+  const db = await getDb();
   const now = new Date().toISOString();
   const id = randomUUID();
 
@@ -28,32 +28,33 @@ export async function createIdea(input: CreateIdeaInput): Promise<Idea> {
 
   const title = input.title?.trim() || metadata.title;
 
-  db.prepare(
-    `INSERT INTO ideas (
+  await db.execute({
+    sql: `INSERT INTO ideas (
       id, title, content, summary, content_type, category, topics, tags,
       status, confidence, embedding, ai_processed, created_at, updated_at
-    ) VALUES (@id, @title, @content, @summary, @content_type, @category, @topics, @tags,
-      @status, @confidence, @embedding, @ai_processed, @created_at, @updated_at)`
-  ).run({
-    id,
-    title,
-    content: input.content,
-    summary: metadata.summary,
-    content_type: metadata.content_type,
-    category: metadata.category,
-    topics: JSON.stringify(metadata.topics),
-    tags: JSON.stringify(metadata.tags),
-    status: metadata.status,
-    confidence: metadata.confidence,
-    embedding: JSON.stringify(embedding),
-    ai_processed: 1,
-    created_at: now,
-    updated_at: now,
+    ) VALUES (:id, :title, :content, :summary, :content_type, :category, :topics, :tags,
+      :status, :confidence, :embedding, :ai_processed, :created_at, :updated_at)`,
+    args: {
+      id,
+      title,
+      content: input.content,
+      summary: metadata.summary,
+      content_type: metadata.content_type,
+      category: metadata.category,
+      topics: JSON.stringify(metadata.topics),
+      tags: JSON.stringify(metadata.tags),
+      status: metadata.status,
+      confidence: metadata.confidence,
+      embedding: JSON.stringify(embedding),
+      ai_processed: 1,
+      created_at: now,
+      updated_at: now,
+    },
   });
 
   await recomputeRelations(id);
 
-  return getIdeaById(id) as Idea;
+  return (await getIdeaById(id)) as Idea;
 }
 
 export interface UpdateIdeaInput {
@@ -68,8 +69,8 @@ export interface UpdateIdeaInput {
 }
 
 export async function updateIdea(id: string, input: UpdateIdeaInput): Promise<Idea | null> {
-  const db = getDb();
-  const existing = getIdeaById(id);
+  const db = await getDb();
+  const existing = await getIdeaById(id);
   if (!existing) return null;
 
   const now = new Date().toISOString();
@@ -92,25 +93,26 @@ export async function updateIdea(id: string, input: UpdateIdeaInput): Promise<Id
     embeddingJson = JSON.stringify(embedding);
   }
 
-  db.prepare(
-    `UPDATE ideas SET
-      title = @title, content = @content, summary = @summary, content_type = @content_type,
-      category = @category, topics = @topics, tags = @tags, status = @status,
-      ${contentChanged ? "embedding = @embedding," : ""}
-      updated_at = @updated_at
-     WHERE id = @id`
-  ).run({
-    id,
-    title: next.title,
-    content: next.content,
-    summary: next.summary,
-    content_type: next.content_type,
-    category: next.category,
-    topics: JSON.stringify(next.topics),
-    tags: JSON.stringify(next.tags),
-    status: next.status,
-    ...(contentChanged ? { embedding: embeddingJson } : {}),
-    updated_at: now,
+  await db.execute({
+    sql: `UPDATE ideas SET
+      title = :title, content = :content, summary = :summary, content_type = :content_type,
+      category = :category, topics = :topics, tags = :tags, status = :status,
+      ${contentChanged ? "embedding = :embedding," : ""}
+      updated_at = :updated_at
+     WHERE id = :id`,
+    args: {
+      id,
+      title: next.title,
+      content: next.content,
+      summary: next.summary,
+      content_type: next.content_type,
+      category: next.category,
+      topics: JSON.stringify(next.topics),
+      tags: JSON.stringify(next.tags),
+      status: next.status,
+      ...(contentChanged ? { embedding: embeddingJson } : {}),
+      updated_at: now,
+    },
   });
 
   if (contentChanged) {
@@ -120,16 +122,20 @@ export async function updateIdea(id: string, input: UpdateIdeaInput): Promise<Id
   return getIdeaById(id);
 }
 
-export function deleteIdea(id: string): boolean {
-  const db = getDb();
-  const result = db.prepare(`DELETE FROM ideas WHERE id = ?`).run(id);
-  db.prepare(`DELETE FROM idea_relations WHERE idea_id = ? OR related_idea_id = ?`).run(id, id);
-  return result.changes > 0;
+export async function deleteIdea(id: string): Promise<boolean> {
+  const db = await getDb();
+  const result = await db.execute({ sql: `DELETE FROM ideas WHERE id = ?`, args: [id] });
+  await db.execute({
+    sql: `DELETE FROM idea_relations WHERE idea_id = ? OR related_idea_id = ?`,
+    args: [id, id],
+  });
+  return result.rowsAffected > 0;
 }
 
-export function getIdeaById(id: string): Idea | null {
-  const db = getDb();
-  const row = db.prepare(`SELECT * FROM ideas WHERE id = ?`).get(id) as IdeaRow | undefined;
+export async function getIdeaById(id: string): Promise<Idea | null> {
+  const db = await getDb();
+  const result = await db.execute({ sql: `SELECT * FROM ideas WHERE id = ?`, args: [id] });
+  const row = result.rows[0] as unknown as IdeaRow | undefined;
   return row ? rowToIdea(row) : null;
 }
 
@@ -143,55 +149,62 @@ export interface ListIdeasParams {
   q?: string; // simple keyword filter on title/content/summary
 }
 
-export function listIdeas(params: ListIdeasParams = {}): Idea[] {
-  const db = getDb();
+const SORT_COLUMNS = new Set(["created_at", "updated_at", "title"]);
+
+export async function listIdeas(params: ListIdeasParams = {}): Promise<Idea[]> {
+  const db = await getDb();
   const clauses: string[] = [];
-  const values: Record<string, unknown> = {};
+  const args: Record<string, string> = {};
 
   if (params.contentType) {
-    clauses.push("content_type = @contentType");
-    values.contentType = params.contentType;
+    clauses.push("content_type = :contentType");
+    args.contentType = params.contentType;
   }
   if (params.category) {
-    clauses.push("category = @category");
-    values.category = params.category;
+    clauses.push("category = :category");
+    args.category = params.category;
   }
   if (params.status) {
-    clauses.push("status = @status");
-    values.status = params.status;
+    clauses.push("status = :status");
+    args.status = params.status;
   }
   if (params.tag) {
-    clauses.push("tags LIKE @tag");
-    values.tag = `%"${params.tag}"%`;
+    clauses.push("tags LIKE :tag");
+    args.tag = `%"${params.tag}"%`;
   }
   if (params.q) {
-    clauses.push("(title LIKE @q OR content LIKE @q OR summary LIKE @q)");
-    values.q = `%${params.q}%`;
+    clauses.push("(title LIKE :q OR content LIKE :q OR summary LIKE :q)");
+    args.q = `%${params.q}%`;
   }
 
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-  const sortBy = params.sortBy || "created_at";
+  const sortBy = params.sortBy && SORT_COLUMNS.has(params.sortBy) ? params.sortBy : "created_at";
   const sortDir = params.sortDir === "asc" ? "ASC" : "DESC";
 
-  const rows = db
-    .prepare(`SELECT * FROM ideas ${where} ORDER BY ${sortBy} ${sortDir}`)
-    .all(values) as IdeaRow[];
+  const result = await db.execute({
+    sql: `SELECT * FROM ideas ${where} ORDER BY ${sortBy} ${sortDir}`,
+    args,
+  });
 
-  return rows.map(rowToIdea);
+  return (result.rows as unknown as IdeaRow[]).map(rowToIdea);
 }
 
 /** Recompute and persist the top related ideas for a given idea against all others. */
 export async function recomputeRelations(ideaId: string, topN = 5): Promise<void> {
-  const db = getDb();
-  const target = db.prepare(`SELECT id, embedding FROM ideas WHERE id = ?`).get(ideaId) as
-    | { id: string; embedding: string | null }
-    | undefined;
+  const db = await getDb();
+  const targetResult = await db.execute({
+    sql: `SELECT id, embedding FROM ideas WHERE id = ?`,
+    args: [ideaId],
+  });
+  const target = targetResult.rows[0] as unknown as { id: string; embedding: string | null } | undefined;
   if (!target || !target.embedding) return;
 
   const targetEmbedding = JSON.parse(target.embedding) as number[];
-  const others = db
-    .prepare(`SELECT id, embedding FROM ideas WHERE id != ? AND embedding IS NOT NULL`)
-    .all(ideaId) as { id: string; embedding: string }[];
+  const othersResult = await db.execute({
+    sql: `SELECT id, embedding FROM ideas WHERE id != ? AND embedding IS NOT NULL`,
+    args: [ideaId],
+  });
+  const others = othersResult.rows as unknown as { id: string; embedding: string }[];
 
   const threshold = similarityThreshold(0.35, 0.08);
   const scored = others
@@ -204,39 +217,39 @@ export async function recomputeRelations(ideaId: string, topN = 5): Promise<void
     .slice(0, topN);
 
   const now = new Date().toISOString();
-  const tx = db.transaction(() => {
-    db.prepare(`DELETE FROM idea_relations WHERE idea_id = ?`).run(ideaId);
-    const insert = db.prepare(
-      `INSERT INTO idea_relations (id, idea_id, related_idea_id, similarity, created_at)
-       VALUES (@id, @idea_id, @related_idea_id, @similarity, @created_at)`
-    );
-    for (const s of scored) {
-      insert.run({
-        id: randomUUID(),
-        idea_id: ideaId,
-        related_idea_id: s.id,
-        similarity: s.similarity,
-        created_at: now,
-      });
-    }
-  });
-  tx();
+  await db.batch(
+    [
+      { sql: `DELETE FROM idea_relations WHERE idea_id = ?`, args: [ideaId] },
+      ...scored.map((s) => ({
+        sql: `INSERT INTO idea_relations (id, idea_id, related_idea_id, similarity, created_at)
+              VALUES (:id, :idea_id, :related_idea_id, :similarity, :created_at)`,
+        args: {
+          id: randomUUID(),
+          idea_id: ideaId,
+          related_idea_id: s.id,
+          similarity: s.similarity,
+          created_at: now,
+        },
+      })),
+    ],
+    "write"
+  );
 }
 
-export function getRelatedIdeas(ideaId: string, limit = 5): RelatedIdea[] {
-  const db = getDb();
+export async function getRelatedIdeas(ideaId: string, limit = 5): Promise<RelatedIdea[]> {
+  const db = await getDb();
   // Relations are stored one-directionally (computed from the newer idea's
   // perspective), so read both directions and merge — an older idea should
   // still show a newly captured idea that turned out to be related to it.
-  const rows = db
-    .prepare(
-      `SELECT i.*, r.similarity as rel_similarity
+  const result = await db.execute({
+    sql: `SELECT i.*, r.similarity as rel_similarity
        FROM idea_relations r
-       JOIN ideas i ON i.id = (CASE WHEN r.idea_id = @ideaId THEN r.related_idea_id ELSE r.idea_id END)
-       WHERE r.idea_id = @ideaId OR r.related_idea_id = @ideaId
-       ORDER BY r.similarity DESC`
-    )
-    .all({ ideaId }) as (IdeaRow & { rel_similarity: number })[];
+       JOIN ideas i ON i.id = (CASE WHEN r.idea_id = :ideaId THEN r.related_idea_id ELSE r.idea_id END)
+       WHERE r.idea_id = :ideaId OR r.related_idea_id = :ideaId
+       ORDER BY r.similarity DESC`,
+    args: { ideaId },
+  });
+  const rows = result.rows as unknown as (IdeaRow & { rel_similarity: number })[];
 
   const seen = new Set<string>();
   const results: RelatedIdea[] = [];
@@ -255,9 +268,10 @@ export interface SemanticSearchResult {
 }
 
 export async function semanticSearch(query: string, limit = 20): Promise<SemanticSearchResult[]> {
-  const db = getDb();
+  const db = await getDb();
   const queryEmbedding = await generateEmbedding(query);
-  const rows = db.prepare(`SELECT * FROM ideas WHERE embedding IS NOT NULL`).all() as IdeaRow[];
+  const result = await db.execute(`SELECT * FROM ideas WHERE embedding IS NOT NULL`);
+  const rows = result.rows as unknown as IdeaRow[];
 
   return rows
     .map((row) => ({
@@ -276,49 +290,49 @@ export interface DashboardStats {
   byCategory: { category: string; count: number }[];
 }
 
-export function getDashboardStats(): DashboardStats {
-  const db = getDb();
-  const total = (db.prepare(`SELECT COUNT(*) as c FROM ideas`).get() as { c: number }).c;
+export async function getDashboardStats(): Promise<DashboardStats> {
+  const db = await getDb();
+  const totalResult = await db.execute(`SELECT COUNT(*) as c FROM ideas`);
+  const total = Number((totalResult.rows[0] as unknown as { c: number }).c);
 
   const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-  const newThisWeek = (
-    db.prepare(`SELECT COUNT(*) as c FROM ideas WHERE created_at >= ?`).get(weekAgo) as { c: number }
-  ).c;
+  const newThisWeekResult = await db.execute({
+    sql: `SELECT COUNT(*) as c FROM ideas WHERE created_at >= ?`,
+    args: [weekAgo],
+  });
+  const newThisWeek = Number((newThisWeekResult.rows[0] as unknown as { c: number }).c);
 
-  const active = (
-    db
-      .prepare(`SELECT COUNT(*) as c FROM ideas WHERE status IN ('Exploring', 'Developing')`)
-      .get() as { c: number }
-  ).c;
+  const activeResult = await db.execute(
+    `SELECT COUNT(*) as c FROM ideas WHERE status IN ('Exploring', 'Developing')`
+  );
+  const active = Number((activeResult.rows[0] as unknown as { c: number }).c);
 
   const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
-  const unfinished = (
-    db
-      .prepare(
-        `SELECT COUNT(*) as c FROM ideas WHERE status NOT IN ('Completed', 'Archived') AND updated_at < ?`
-      )
-      .get(ninetyDaysAgo) as { c: number }
-  ).c;
+  const unfinishedResult = await db.execute({
+    sql: `SELECT COUNT(*) as c FROM ideas WHERE status NOT IN ('Completed', 'Archived') AND updated_at < ?`,
+    args: [ninetyDaysAgo],
+  });
+  const unfinished = Number((unfinishedResult.rows[0] as unknown as { c: number }).c);
 
-  const byCategory = db
-    .prepare(
-      `SELECT COALESCE(category, 'Uncategorized') as category, COUNT(*) as count
+  const byCategoryResult = await db.execute(
+    `SELECT COALESCE(category, 'Uncategorized') as category, COUNT(*) as count
        FROM ideas GROUP BY category ORDER BY count DESC`
-    )
-    .all() as { category: string; count: number }[];
+  );
+  const byCategory = (
+    byCategoryResult.rows as unknown as { category: string; count: number }[]
+  ).map((r) => ({ category: r.category, count: Number(r.count) }));
 
   return { total, newThisWeek, active, unfinished, byCategory };
 }
 
-export function getRediscoverIdeas(limit = 5): Idea[] {
-  const db = getDb();
+export async function getRediscoverIdeas(limit = 5): Promise<Idea[]> {
+  const db = await getDb();
   const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
-  const rows = db
-    .prepare(
-      `SELECT * FROM ideas
+  const result = await db.execute({
+    sql: `SELECT * FROM ideas
        WHERE status NOT IN ('Completed', 'Archived') AND updated_at < ?
-       ORDER BY updated_at ASC LIMIT ?`
-    )
-    .all(ninetyDaysAgo, limit) as IdeaRow[];
-  return rows.map(rowToIdea);
+       ORDER BY updated_at ASC LIMIT ?`,
+    args: [ninetyDaysAgo, limit],
+  });
+  return (result.rows as unknown as IdeaRow[]).map(rowToIdea);
 }
